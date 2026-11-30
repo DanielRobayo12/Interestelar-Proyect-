@@ -9,6 +9,7 @@ from launch.substitutions import PathJoinSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
 from xacro import process_file
 
+
 PKG = 'interestelar_pkg'
 
 ARGUMENTS = [
@@ -23,6 +24,9 @@ ARGUMENTS = [
     DeclareLaunchArgument('use_sim_time', default_value='true', description='Usar el reloj de Gazebo.'),
     DeclareLaunchArgument('entity', default_value='interestelar', description='Nombre del modelo en Gazebo.'),
     DeclareLaunchArgument('lanzar_central', default_value='True', description='Lanzar central_node en modo simulación.'),
+    DeclareLaunchArgument('port', default_value='/dev/ttyUSB0',description='Puerto serie del PIC16F18446'),
+    DeclareLaunchArgument('baud', default_value='9600', description="Baudrate de comunicacion serial"),
+    DeclareLaunchArgument('gui', default_value='true', description='Abrir la interfaz Qt'),
 ]
 
 # ========== Get robot descrption files ==========
@@ -53,7 +57,7 @@ def generate_launch_description():
             package='ros_gz_bridge', executable='parameter_bridge',
             arguments=['/clock@rosgraph_msgs/msg/Clock[gz.msgs.Clock'],
             output='screen', condition=IfCondition(LaunchConfiguration('ros_bridge')),
-            )
+                )
     
     # ========== Robot State Publisher ==========
     rsp = Node(
@@ -76,20 +80,52 @@ def generate_launch_description():
                 '-z', LaunchConfiguration('initial_pose_z'),
                 '-R', '0', '-P', '0',
                 '-Y', LaunchConfiguration('initial_pose_yaw'),
-            ])
+                ])
     
     # ========== Join State Broadcaster ==========
     jsb = Node(
-        package='controller_manager', executable='spawner', output='screen',
-        arguments=['joint_state_broadcaster', '--controller-manager', '/controller_manager'],
-    )
+            package='controller_manager', executable='spawner', output='screen',
+            arguments=['joint_state_broadcaster', '--controller-manager', '/controller_manager'],
+            )
 
     # ========== Posicion Controller ==========
     pos = Node(
-        package='controller_manager', executable='spawner', output='screen',
-        arguments=['posicion_controller', '--controller-manager', '/controller_manager'],
-    )
+            package='controller_manager', executable='spawner', output='screen',
+            arguments=['posicion_controller', '--controller-manager', '/controller_manager'],
+                )
 
+
+    #========== NODO central ==========
+    central = Node(
+                package=PKG, 
+                executable='central_node', 
+                output='screen',
+                parameters=[{'modo_sim': True, 'use_sim_time': use_sim_time}],
+                condition=IfCondition(LaunchConfiguration('lanzar_central')),
+                )
+    #========== NODO n2yo_connect ==========
+    n2yo = Node(package='interestelar_pkg', 
+                executable='n2yo_connect',
+                name='n2yo_api', 
+                output='screen'
+                )
+    #========== NODO uart_bridge ==========
+    uart = Node(package='interestelar_pkg', 
+                executable='uart_bridge',
+                name='serial_bridge', 
+                output='screen',
+                parameters=[{
+                    'port': LaunchConfiguration('port'),
+                    'baud': LaunchConfiguration('baud'),
+                    'source': 'look_angles',
+                }])
+    #========== NODO satelite gui ==========
+    gui = Node(package='interfaz_QT',
+               executable='satelite_gui',
+               name='interfaz',
+               output='screen'
+               )
+    
     # ========== Add to ld ==========
     ld.add_action(gz_spawn)
     ld.add_action(clock)
@@ -98,12 +134,13 @@ def generate_launch_description():
     ld.add_action(RegisterEventHandler(OnProcessExit(target_action=spawn, on_exit=[jsb])))
     ld.add_action(RegisterEventHandler(OnProcessExit(target_action=jsb, on_exit=[pos])))
 
-    # 6. Nodo central en modo simulación (publica en /posicion_controller/commands y lee /joint_states).
-    # ld.add_action(Node(
-    #     package=PKG, executable='central_node', output='screen',
-    #     parameters=[{'modo_sim': True, 'use_sim_time': use_sim_time}],
-    #     condition=IfCondition(LaunchConfiguration('lanzar_central')),
-    # ))
+    ld.add_action(central)
+    ld.add_action(n2yo)
+    #ld.add_action(uart)
+    ld.add_action(gui)
+
+   
+    
 
     # RViz opcional:
     # ld.add_action(Node(

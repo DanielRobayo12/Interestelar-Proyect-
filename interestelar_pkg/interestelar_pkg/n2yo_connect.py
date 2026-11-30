@@ -6,7 +6,6 @@ import time
 from rclpy.node import Node
 from sensor_msgs.msg import NavSatFix, NavSatStatus
 from std_msgs.msg import Float64MultiArray
-from geometry_msgs.msg import Twist
 from dataclasses import dataclass
 
 #=== Global Variables ===
@@ -218,15 +217,12 @@ def to_NavSatFix(sat):
 #============================ class to look angles ==============================
 # data = [azimuth (deg), elevacion (deg), eclipsed (0.0 / 1.0)]
 def to_look_angles(sat):
-    msg = Twist()
-    msg.linear.x = float(sat.latitud_satelite)
-    msg.linear.y = float(sat.longitud_satelite)
-    msg.linear.z = float(sat.altitud_satelite)
-    msg.angular.x = float(sat.eclipsed)
-    msg.angular.y =  float(sat.elevacion)
-    msg.angular.z = float(sat.azimuth)
-    
-    return msg
+    # Contrato con central_node: Float64MultiArray [az, el, eclipsed]
+    return Float64MultiArray(data=[
+        float(sat.azimuth),
+        float(sat.elevacion),
+        float(sat.eclipsed),
+    ])
 
 #============================ Timmer 1 read data ==============================
 def timmer_read_data():
@@ -262,8 +258,9 @@ def main():
 
     #create a node
     node = rclpy.create_node("n2yo_api")
-    pub_fix = node.create_publisher(NavSatFix, "/navSatelite", 10)
-    pub_look = node.create_publisher(Twist, "/satelite", 10)
+    # Tópicos que lee central_node
+    pub_fix = node.create_publisher(NavSatFix, "/satelite", 10)
+    pub_look = node.create_publisher(Float64MultiArray, "/satelite/look_angles", 10)
 
     print("==================================================")
     print("   I N T E R E S T E L A R     P R O Y E C T")

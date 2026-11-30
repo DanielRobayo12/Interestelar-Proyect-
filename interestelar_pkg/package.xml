@@ -33,6 +33,9 @@
   <exec_depend>ros_gz_sim</exec_depend>
   <exec_depend>ros_gz_bridge</exec_depend>
 
+  <!-- Interfaz Qt (otro paquete del workspace), la lanza gz_launch.launch.py -->
+  <exec_depend>interfaz_QT</exec_depend>
+
   <export>
     <build_type>ament_python</build_type>
   </export>

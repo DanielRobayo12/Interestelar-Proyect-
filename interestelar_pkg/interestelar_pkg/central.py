@@ -57,6 +57,10 @@ class CentralNode(Node):
         self.declare_parameter('gemelo_fuente', 'real')
         self.declare_parameter('rx_regex', RX_REGEX_DEFAULT)
         self.declare_parameter('pid_formato', PID_FMT_DEFAULT)
+        # Simulación (Gazebo + ros2_control)
+        self.declare_parameter('modo_sim', False)
+        self.declare_parameter('sim_cmd_topic', '/posicion_controller/commands')
+        self.declare_parameter('sim_joints', ['azimuth', 'elevacion'])
 
         parameter = lambda name: self.get_parameter(name).value  # noqa: E731
         requested_mode = parameter('modo_inicial')
@@ -70,6 +74,8 @@ class CentralNode(Node):
         self.gemelo_fuente = parameter('gemelo_fuente')
         self.rx_regex = re.compile(parameter('rx_regex'))
         self.pid_fmt = parameter('pid_formato')
+        self.modo_sim = bool(parameter('modo_sim'))
+        self.sim_joints = list(parameter('sim_joints'))
 
         self.api = None
         self.eclipsed = None
@@ -101,12 +107,20 @@ class CentralNode(Node):
         self.create_subscription(Float64MultiArray, '/gui/pid', self.on_gui_pid, 10)
         self.create_subscription(Int32, '/gui/norad', self.on_gui_norad, 10)
         self.create_subscription(String, '/gui/cmd_raw', self.on_gui_cmd_raw, 10)
+        # Gazebo (joint_state_broadcaster) -> central: en simulación es la posición "real"
+        if self.modo_sim:
+            self.create_subscription(JointState, '/joint_states', self.on_sim_joints, 10)
 
         # Central -> UART, API, RViz y Qt
         self.pub_goto = self.create_publisher(Twist, '/hw/goto', 10)
         self.pub_cmd = self.create_publisher(String, '/hw/cmd', 10)
         self.pub_norad = self.create_publisher(Int32, '/satelite/norad_id', latched)
-        self.pub_joints = self.create_publisher(JointState, '/joint_states', 10)
+        # Central -> Gazebo: [azimuth, elevacion] en radianes, mismo orden que controllers.yaml
+        self.pub_sim_cmd = self.create_publisher(
+            Float64MultiArray, parameter('sim_cmd_topic'), 10)
+        # En simulación /joint_states lo publica Gazebo; publicarlo aquí también chocaría.
+        self.pub_joints = None if self.modo_sim else self.create_publisher(
+            JointState, '/joint_states', 10)
         self.pub_deseado = self.create_publisher(Float64MultiArray, '/central/deseado', 10)
         self.pub_real = self.create_publisher(Float64MultiArray, '/central/real', 10)
         self.pub_error = self.create_publisher(Float64MultiArray, '/central/error', 10)
@@ -120,7 +134,7 @@ class CentralNode(Node):
         self.pub_norad.publish(Int32(data=self.norad))
         self.get_logger().info(
             f'Nodo central listo | modo={self.modo} | NORAD={self.norad} | '
-            f'gemelo={self.gemelo_fuente}')
+            f'gemelo={self.gemelo_fuente} | sim={self.modo_sim}')
 
     # ------------------------------ API ------------------------------
     def on_api_look(self, msg):
@@ -148,6 +162,20 @@ class CentralNode(Node):
         if position is not None:
             self.real = (wrap_360(position[0]), position[1])
             self.t_real = time.monotonic()
+
+    # ----------------------------- Gazebo -----------------------------
+    def on_sim_joints(self, msg):
+        try:
+            i_az = msg.name.index(self.sim_joints[0])
+            i_el = msg.name.index(self.sim_joints[1])
+            az = math.degrees(msg.position[i_az])
+            el = math.degrees(msg.position[i_el])
+        except (ValueError, IndexError):
+            return
+        if not (math.isfinite(az) and math.isfinite(el)):
+            return
+        self.real = (wrap_360(az), el)
+        self.t_real = time.monotonic()
 
     # ------------------------------- Qt -------------------------------
     def on_gui_modo(self, msg):
@@ -246,6 +274,12 @@ class CentralNode(Node):
             twist.angular.y = self.deseado[1]
             self.pub_goto.publish(twist)
 
+            # Gazebo: JointGroupPositionController espera radianes en el orden de 'joints'
+            self.pub_sim_cmd.publish(Float64MultiArray(data=[
+                math.radians(wrap_360(self.deseado[0])),
+                math.radians(clamp(self.deseado[1], 0.0, 90.0)),
+            ]))
+
         if self.deseado is not None:
             self.pub_deseado.publish(Float64MultiArray(data=list(self.deseado)))
         if self.real is not None:
@@ -259,7 +293,7 @@ class CentralNode(Node):
             pose = self.real
         else:
             pose = self.deseado
-        if pose is not None:
+        if pose is not None and self.pub_joints is not None:
             joint_state = JointState()
             joint_state.header.stamp = self.get_clock().now().to_msg()
             joint_state.name = ['azimuth', 'elevacion']
