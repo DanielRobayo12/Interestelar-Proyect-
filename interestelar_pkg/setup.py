@@ -40,6 +40,7 @@ setup(
             'uart_bridge = interestelar_pkg.uart_bridge:main',
             'app = interestelar_pkg.interfaz.app:main',
             'joints_pub = interestelar_pkg.joints_pub:main',
+            'central_node = interestelar_pkg.central:main',
         ],
     },
 )

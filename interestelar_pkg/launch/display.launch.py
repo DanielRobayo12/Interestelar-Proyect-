@@ -39,9 +39,9 @@ def generate_launch_description():
             )}]
         ),
         Node(
-            package="joint_state_publisher_gui",
-            executable="joint_state_publisher_gui",
-            output="screen"
+            package='interestelar_pkg',
+            executable='central_node',
+            output='screen'
         ),
         Node(
             package='rviz2',
