@@ -183,9 +183,13 @@ class CentralNode(Node):
         if mode not in MODOS:
             self.get_logger().warning(f'Modo invalido "{msg.data}". Usa {MODOS}')
             return
+        if mode == self.modo:
+            return
+        if mode == 'manual':
+            # Al pasar a manual la antena se queda donde está, no vuelve a un objetivo viejo
+            self.manual = self.real or self.deseado or self.manual
         self.modo = mode
-        if mode == 'manual' and self.manual is None:
-            self.manual = self.real or self.deseado
+        self.get_logger().info(f'Modo {mode} activado desde la GUI')
 
     def on_gui_manual(self, msg):
         if len(msg.data) < 2:
@@ -209,7 +213,11 @@ class CentralNode(Node):
         self.pid[eje] = (kp, ki, kd)
 
     def on_gui_norad(self, msg):
+        # "Seguir" en la GUI: cambia de satélite y vuelve a seguimiento automático
         self.set_norad(msg.data)
+        if self.modo != 'auto':
+            self.modo = 'auto'
+            self.get_logger().info('Modo auto (seguimiento) activado desde la GUI')
 
     def set_norad(self, norad):
         if int(norad) <= 0:

@@ -10,6 +10,8 @@ los comandos, el NORAD y los datos de telemetría/API.
 from __future__ import annotations
 
 import html
+import json
+import time
 import math
 import os
 import queue
@@ -88,6 +90,8 @@ RX_TOPIC = "/central/rx"
 NORAD_TOPIC = "/gui/norad"
 INFO_TOPIC = "/central/info"
 LOOK_ANGLES_TOPIC = "/central/look_angles"
+MODO_TOPIC = "/gui/modo"
+ESTADO_TOPIC = "/central/estado"
 NODE_NAME = "satelite_gui_node"
 
 PLOT_REFRESH_HZ = 20
@@ -99,6 +103,14 @@ WINDOW_OPTIONS: tuple[tuple[str, Optional[float]], ...] = (
     ("5 min", 300.0),
     ("Todo", None),
 )
+
+# Modos del nodo central: (clave, texto, color)
+MODOS_UI: tuple[tuple[str, str, str], ...] = (
+    ("auto", "AUTO", "#22c55e"),
+    ("manual", "MANUAL", "#38bdf8"),
+    ("stop", "STOP", "#ef4444"),
+)
+ESTADO_TIMEOUT_S = 3.0
 
 QUICK_SATELLITES: tuple[tuple[str, int], ...] = (
     ("ISS", 25544),
@@ -214,6 +226,7 @@ class SateliteRosNode(Node):
         on_rx,
         on_sat_info,
         on_look_angles,
+        on_estado,
         on_drain_tx,
         node_name: str = NODE_NAME,
         cmd_topic: str = CMD_TOPIC,
@@ -221,10 +234,13 @@ class SateliteRosNode(Node):
         norad_topic: str = NORAD_TOPIC,
         info_topic: str = INFO_TOPIC,
         look_angles_topic: str = LOOK_ANGLES_TOPIC,
+        modo_topic: str = MODO_TOPIC,
+        estado_topic: str = ESTADO_TOPIC,
     ) -> None:
         super().__init__(node_name)
         self._cmd_pub = self.create_publisher(String, cmd_topic, 10)
         self._norad_pub = self.create_publisher(Int32, norad_topic, 10)
+        self._modo_pub = self.create_publisher(String, modo_topic, 10)
 
         self._rx_sub = self.create_subscription(String, rx_topic, self._on_rx_msg, 10)
         self._info_sub = self.create_subscription(
@@ -233,8 +249,12 @@ class SateliteRosNode(Node):
         self._look_angles_sub = self.create_subscription(
             Float64MultiArray, look_angles_topic, self._on_look_angles_msg, 10
         )
+        self._estado_sub = self.create_subscription(
+            String, estado_topic, self._on_estado_msg, 10
+        )
 
         self._on_rx = on_rx
+        self._on_estado = on_estado
         self._on_sat_info = on_sat_info
         self._on_look_angles = on_look_angles
         # Guard condition para despertar rclpy.spin inmediatamente al encolar TX.
@@ -256,6 +276,14 @@ class SateliteRosNode(Node):
             return
         self._on_look_angles(az, el, eclipsed_val >= 0.5)
 
+    def _on_estado_msg(self, msg: String) -> None:
+        self._on_estado(msg.data)
+
+    def publish_modo(self, modo: str) -> None:
+        msg = String()
+        msg.data = modo
+        self._modo_pub.publish(msg)
+
     def publish_command(self, command: str) -> None:
         msg = String()
         msg.data = command
@@ -273,6 +301,8 @@ class RosSpinThread(QThread):
     rx_received = Signal(str)
     tx_published = Signal(str)
     norad_published = Signal(int)
+    modo_published = Signal(str)
+    estado_received = Signal(str)
     sat_info_received = Signal(str)
     look_angles_received = Signal(float, float, bool)
     status_changed = Signal(str)
@@ -286,9 +316,13 @@ class RosSpinThread(QThread):
         norad_topic: str = NORAD_TOPIC,
         info_topic: str = INFO_TOPIC,
         look_angles_topic: str = LOOK_ANGLES_TOPIC,
+        modo_topic: str = MODO_TOPIC,
+        estado_topic: str = ESTADO_TOPIC,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self._modo_topic = modo_topic
+        self._estado_topic = estado_topic
         self._node_name = node_name
         self._cmd_topic = cmd_topic
         self._rx_topic = rx_topic
@@ -321,6 +355,16 @@ class RosSpinThread(QThread):
         self._tx_queue.put(("norad", validated))
         self._wake_spin_thread()
 
+    def enqueue_modo(self, modo: str) -> None:
+        """Encola un cambio de modo (auto/manual/stop) para publicarlo en /gui/modo."""
+        if modo not in {key for key, _, _ in MODOS_UI}:
+            raise ValueError(f"Modo inválido: {modo!r}")
+        self._tx_queue.put(("modo", modo))
+        self._wake_spin_thread()
+
+    def _handle_estado(self, raw_json: str) -> None:
+        self.estado_received.emit(raw_json)
+
     def _handle_rx(self, line: str) -> None:
         self.rx_received.emit(line)
 
@@ -349,6 +393,10 @@ class RosSpinThread(QThread):
                     norad_val = int(payload)
                     node.publish_norad_id(norad_val)
                     self.norad_published.emit(norad_val)
+                elif kind == "modo":
+                    modo_val = str(payload)
+                    node.publish_modo(modo_val)
+                    self.modo_published.emit(modo_val)
             except Exception as exc:
                 self.error_occurred.emit(f"Error publicando '{payload}': {exc}")
 
@@ -359,6 +407,7 @@ class RosSpinThread(QThread):
                 on_rx=self._handle_rx,
                 on_sat_info=self._handle_sat_info,
                 on_look_angles=self._handle_look_angles,
+                on_estado=self._handle_estado,
                 on_drain_tx=self._drain_tx_queue,
                 node_name=self._node_name,
                 cmd_topic=self._cmd_topic,
@@ -366,14 +415,17 @@ class RosSpinThread(QThread):
                 norad_topic=self._norad_topic,
                 info_topic=self._info_topic,
                 look_angles_topic=self._look_angles_topic,
+                modo_topic=self._modo_topic,
+                estado_topic=self._estado_topic,
             )
             with self._lock:
                 self._node = node
                 self._guard_condition = node.tx_guard_condition
 
             self.status_changed.emit(
-                f"ROS 2 activo — pub: {self._cmd_topic}, {self._norad_topic} | "
-                f"sub: {self._rx_topic}, {self._info_topic}, {self._look_angles_topic}"
+                f"ROS 2 activo — pub: {self._cmd_topic}, {self._norad_topic}, "
+                f"{self._modo_topic} | sub: {self._rx_topic}, {self._info_topic}, "
+                f"{self._look_angles_topic}, {self._estado_topic}"
             )
             self._drain_tx_queue()
 
@@ -421,6 +473,10 @@ class MainWindow(QMainWindow):
         self._last_eclipsed: Optional[bool] = None
         self._has_look_angles = False
 
+        # Modo reportado por el nodo central (/central/estado)
+        self._central_modo: Optional[str] = None
+        self._last_estado_time: Optional[float] = None
+
         self.setWindowTitle("Control Satelital: QT + ROS2")
         self.resize(1220, 820)
         self.setMinimumSize(940, 680)
@@ -436,6 +492,13 @@ class MainWindow(QMainWindow):
         self._plot_timer.setInterval(PLOT_REFRESH_MS)
         self._plot_timer.timeout.connect(self._on_plot_timer)
         self._plot_timer.start()
+
+        # Vigila que /central/estado siga llegando (detecta central caído).
+        self._estado_timer = QTimer(self)
+        self._estado_timer.setInterval(1000)
+        self._estado_timer.timeout.connect(self._check_estado_timeout)
+        self._estado_timer.start()
+        self._apply_modo_ui(None)
 
     def _make_spinbox(
         self,
@@ -520,6 +583,29 @@ class MainWindow(QMainWindow):
             self._el_err_label,
             self._el_obj_label,
         ) = self._create_indicator_card(layout, "ELEVACIÓN ACTUAL", "#22c55e")
+
+        # Tarjeta de modo del nodo central
+        modo_card = QFrame()
+        modo_card.setStyleSheet(
+            "QFrame {"
+            "  background-color: #0f172a;"
+            "  border: 1px solid #1e293b;"
+            "  border-radius: 6px;"
+            "}"
+        )
+        modo_vbox = QVBoxLayout(modo_card)
+        modo_vbox.setContentsMargins(12, 6, 12, 6)
+        modo_vbox.setSpacing(2)
+        modo_title = QLabel("MODO")
+        modo_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        modo_title.setStyleSheet(
+            "color: #94a3b8; font-size: 10px; font-weight: bold; border: none;"
+        )
+        self._header_modo_label = QLabel("--")
+        self._header_modo_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        modo_vbox.addWidget(modo_title)
+        modo_vbox.addWidget(self._header_modo_label)
+        layout.addWidget(modo_card)
 
         # Tarjeta resumen de satélite activo en el encabezado
         sat_card = QFrame()
@@ -633,6 +719,24 @@ class MainWindow(QMainWindow):
 
         left_col = QVBoxLayout()
         left_col.setSpacing(12)
+
+        # (0) Modo de operación del nodo central (/gui/modo)
+        modo_group = QGroupBox("Modo de operación")
+        modo_vbox = QVBoxLayout(modo_group)
+        modo_vbox.setSpacing(8)
+        modo_buttons_row = QHBoxLayout()
+        modo_buttons_row.setSpacing(10)
+        self._modo_buttons: dict[str, QPushButton] = {}
+        for key, text, _color in MODOS_UI:
+            btn = QPushButton(text)
+            btn.setMinimumHeight(40)
+            self._modo_buttons[key] = btn
+            modo_buttons_row.addWidget(btn)
+        self._modo_status_label = QLabel("Modo actual: sin datos del nodo central")
+        self._modo_status_label.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        modo_vbox.addLayout(modo_buttons_row)
+        modo_vbox.addWidget(self._modo_status_label)
+        left_col.addWidget(modo_group)
 
         # (1) Posicionamiento A, E y G
         pos_group = QGroupBox("Posicionamiento manual (A, E, G)")
@@ -1176,6 +1280,8 @@ class MainWindow(QMainWindow):
         self._ros_thread.rx_received.connect(self.on_rx_received, queued)
         self._ros_thread.tx_published.connect(self.on_tx_published, queued)
         self._ros_thread.norad_published.connect(self.on_norad_published, queued)
+        self._ros_thread.modo_published.connect(self.on_modo_published, queued)
+        self._ros_thread.estado_received.connect(self.on_estado_received, queued)
         self._ros_thread.sat_info_received.connect(self.on_sat_info_received, queued)
         self._ros_thread.look_angles_received.connect(
             self.on_look_angles_received, queued
@@ -1186,6 +1292,10 @@ class MainWindow(QMainWindow):
         # Vista previa de G<az>,<el>
         self._az_spin.valueChanged.connect(self._update_go_preview)
         self._el_spin.valueChanged.connect(self._update_go_preview)
+
+        # Pestaña Control — Modo de operación
+        for key, btn in self._modo_buttons.items():
+            btn.clicked.connect(lambda _checked=False, m=key: self._send_modo(m))
 
         # Pestaña Control — Posicionamiento
         self._btn_send_a.clicked.connect(self._send_azimut)
@@ -1242,6 +1352,72 @@ class MainWindow(QMainWindow):
         except ProtocolError as exc:
             self._append_log("ERR", str(exc))
             self._status_bar.showMessage(f"Comando rechazado: {exc}", 5000)
+
+    # ------------------------------------------------------------------
+    # Modo de operación (/gui/modo -> central, /central/estado -> GUI)
+    # ------------------------------------------------------------------
+    def _send_modo(self, modo: str) -> None:
+        try:
+            self._ros_thread.enqueue_modo(modo)
+        except ValueError as exc:
+            self._append_log("ERR", str(exc))
+
+    @Slot(str)
+    def on_modo_published(self, modo: str) -> None:
+        self._append_log("TX", f"Modo solicitado -> {modo}")
+        self._status_bar.showMessage(f"Modo '{modo}' publicado en {MODO_TOPIC}", 4000)
+
+    @Slot(str)
+    def on_estado_received(self, raw_json: str) -> None:
+        try:
+            estado = json.loads(raw_json)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(estado, dict):
+            return
+        modo = estado.get("modo")
+        self._last_estado_time = time.monotonic()
+        if modo != self._central_modo:
+            if self._central_modo is not None:
+                self._append_log("INF", f"Nodo central en modo: {modo}")
+            self._central_modo = modo
+            self._apply_modo_ui(modo)
+
+    def _check_estado_timeout(self) -> None:
+        if self._central_modo is None or self._last_estado_time is None:
+            return
+        if time.monotonic() - self._last_estado_time > ESTADO_TIMEOUT_S:
+            self._central_modo = None
+            self._apply_modo_ui(None)
+            self._append_log("ERR", f"Sin datos de {ESTADO_TOPIC}: ¿nodo central caído?")
+
+    def _apply_modo_ui(self, modo: Optional[str]) -> None:
+        """Resalta el botón del modo que reporta el central (fuente de verdad)."""
+        colors = {key: color for key, _, color in MODOS_UI}
+        texts = {key: text for key, text, _ in MODOS_UI}
+        for key, btn in self._modo_buttons.items():
+            if key == modo:
+                color = colors[key]
+                btn.setStyleSheet(
+                    "QPushButton {"
+                    f"  background-color: {color}; color: #0b1120; font-weight: bold;"
+                    f"  border: 2px solid {color}; border-radius: 5px; padding: 6px 14px;"
+                    "}"
+                )
+            else:
+                btn.setStyleSheet("")
+        if modo in colors:
+            color, text = colors[modo], texts[modo]
+            status = f"Modo actual (nodo central): {text}"
+        else:
+            color, text = "#64748b", "--"
+            status = "Modo actual: sin datos del nodo central"
+        self._header_modo_label.setText(text)
+        self._header_modo_label.setStyleSheet(
+            f"color: {color}; font-size: 20px; font-weight: bold; "
+            "font-family: monospace; border: none;"
+        )
+        self._modo_status_label.setText(status)
 
     def _update_go_preview(self) -> None:
         try:
