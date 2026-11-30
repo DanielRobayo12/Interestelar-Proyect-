@@ -62,7 +62,8 @@ def generate_launch_description():
                 parameters=[{
                     'port': LaunchConfiguration('port'),
                     'baud': LaunchConfiguration('baud'),
-                    'source': 'look_angles',
+                    # Recibe el objetivo del central por /hw/goto, /hw/cmd y devuelve /hw/rx
+                    'source': 'central',
                 }]),
 
         Node(package='interestelar_pkg', executable='app',
