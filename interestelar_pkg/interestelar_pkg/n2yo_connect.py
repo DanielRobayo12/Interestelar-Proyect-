@@ -34,7 +34,7 @@ API_KEY = os.environ.get('N2YO_API_KEY', '')
 NORAD_ID = 69427 #ISS ID
 N_SEGUNDOS = 300
 
-LATITUD = 4.627125
+LATITUD = 4.627125  
 LONGITUD = -74.064183
 ALTITUD = 2600           #Coordenadas de edificio ingenieria
 

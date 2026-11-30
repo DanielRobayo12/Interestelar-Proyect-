@@ -1,0 +1,41 @@
+<?xml version="1.0"?>
+<robot name="controlls" xmlns:xacro="http://www.ros.org/wiki/xacro">
+
+  <ros2_control name="GazeboSystem" type="system">
+    
+    <hardware>
+        <plugin>gz_ros2_control/GazeboSimSystem</plugin>
+    </hardware>
+
+    <!--========= controllers from azimuth ========= -->
+    <joint name="azimuth">
+        <command_interface name="position"/>
+
+        <state_interface name="velocity"/>
+        <state_interface name="position">
+            <param name="initial_value">0.0</param>
+        </state_interface>
+    </joint>
+
+    <!--========= controllers from elevation ========= -->
+     <joint name="elevacion">
+        <command_interface name="position"/>
+        
+        <state_interface name="velocity"/>
+        <state_interface name="position">
+            <param name="initial_value">0.0</param>
+        </state_interface>
+    </joint>
+  
+  </ros2_control>
+
+
+  <gazebo>
+    <plugin filename="gz_ros2_control-system"
+            name="gz_ros2_control::GazeboSimROS2ControlPlugin">
+        <parameters>$(find interestelar_pkg)/config/controllers.yaml</parameters>
+    </plugin>
+  </gazebo>
+
+
+</robot>

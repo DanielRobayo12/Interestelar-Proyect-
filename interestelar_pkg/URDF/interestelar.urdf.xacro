@@ -1,9 +1,10 @@
-
+<?xml version="1.0"?>
 <robot name="robot" xmlns:xacro="http://www.ros.org/wiki/xacro">
 
     <!-- ========= Xacro Import =========-->
     <xacro:include filename="$(find interestelar_pkg)/URDF/base.urdf.xacro" />
     <xacro:include filename="$(find interestelar_pkg)/URDF/tripode.urdf.xacro" />
+    <xacro:include filename="$(find interestelar_pkg)/URDF/controlls.urdf.xacro" />
 
     <!-- ========= Xacro include  =========-->
     <xacro:tripode link="tripode" />
@@ -25,6 +26,10 @@
       <child link="base" />
       <origin xyz="0 0 1.18374" />
    </joint>
+
+
+
+   
 
 
 

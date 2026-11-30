@@ -38,11 +38,11 @@ def generate_launch_description():
                 value_type=str
             )}]
         ),
-        Node(
-            package="joint_state_publisher_gui",
-            executable="joint_state_publisher_gui",
-            output="screen"
-        ),
+        # Node(
+        #     package="joint_state_publisher_gui",
+        #     executable="joint_state_publisher_gui",
+        #     output="screen"
+        # ),
         Node(
             package='rviz2',
             executable='rviz2', 

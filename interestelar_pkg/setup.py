@@ -17,9 +17,7 @@ setup(
         (os.path.join('share',package_name, 'launch'), glob(os.path.join('launch','*launch.[pxy][yma]*'))),
         (os.path.join('share',package_name, 'rviz2'), glob(os.path.join('rviz2','*.rviz'))),
         (os.path.join('share', package_name, 'URDF', 'meshes'), glob('URDF/meshes/*.stl')),
-        ('share/interestelar_pkg/config', [
-        'config/bridge_config.yaml']),
-        
+        (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         ('share/interestelar_pkg/worlds', [
         'worlds/world.sdf']),
     ],
