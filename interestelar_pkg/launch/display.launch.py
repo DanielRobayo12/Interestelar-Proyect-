@@ -44,6 +44,11 @@ def generate_launch_description():
         #     output="screen"
         # ),
         Node(
+            package='interestelar_pkg',
+            executable='central_node',
+            output='screen'
+        ),
+        Node(
             package='rviz2',
             executable='rviz2', 
             arguments=['-d', rviz_file],
