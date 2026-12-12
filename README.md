@@ -33,53 +33,37 @@
 
 ## 🧩 Arquitectura (diagrama de bloques)
 
-```mermaid
-flowchart LR
-    subgraph EXT["🌍 Externo"]
-        N2YO[("☁️ API N2YO<br/>posiciones del satélite")]
-    end
-
-    subgraph ROS["🤖 ROS 2 · interestelar_pkg"]
-        direction TB
-        N2["📡 n2yo_connect<br/>(n2yo_api)"]
-        CEN{{"🧠 central_node<br/>modos: auto · manual · stop<br/>PID · límites · NORAD"}}
-        UART["🔌 uart_bridge<br/>(serial_bridge)"]
-        RSP["🦾 robot_state_publisher<br/>URDF / Xacro"]
-    end
-
-    subgraph GUI["🖥️ interfaz_QT"]
-        QT["satelite_gui<br/>PySide6 + pyqtgraph"]
-    end
-
-    subgraph HW["⚙️ Hardware real"]
-        PIC["🔲 PIC16F18446<br/>9600 8N1"]
-        ANT["📶 Antena<br/>azimut + elevación"]
-    end
-
-    subgraph SIM["🪞 Gemelo digital"]
-        CTRL["ros2_control<br/>joint_state_broadcaster<br/>posicion_controller"]
-        GZ["🌌 Gazebo<br/>world.sdf"]
-        RV["👁️ RViz2"]
-    end
-
-    N2YO -- "HTTPS (cada 10 s)" --> N2
-    N2 -- "/satelite<br/>/satelite/look_angles<br/>/satelite/info" --> CEN
-    CEN -- "/satelite/norad_id" --> N2
-
-    QT -- "/gui/modo · /gui/manual<br/>/gui/pid · /gui/norad<br/>/gui/cmd_raw" --> CEN
-    CEN -- "/central/deseado · real · error<br/>/central/estado · info · rx" --> QT
-
-    CEN -- "/hw/goto · /hw/cmd" --> UART
-    UART -- "G&lt;az&gt;,&lt;el&gt; · P I D · S Z X" --> PIC
-    PIC --> ANT
-    PIC -- "AZ=..,EL=.." --> UART
-    UART -- "/hw/rx" --> CEN
-
-    CEN -- "/posicion_controller/commands<br/>[azimuth, elevacion] rad" --> CTRL
-    CTRL --> GZ
-    GZ -- "/joint_states" --> CEN
-    RSP -. "robot_description" .-> GZ
-    RSP -. "/tf" .-> RV
+```text
+┌────────────┐   HTTPS (10 s)     ┌────────────────┐
+│  API N2YO  │ ──────────────────►│  n2yo_connect  │
+│(satélites) │                    │ cliente + CSV  │
+└────────────┘                    └───────┬────────┘
+                                          │ /satelite · /satelite/look_angles · /satelite/info
+                                          ▼ (retorno: /satelite/norad_id)
+                              ┌───────────────────────┐
+┌──────────────┐              │                       │ /hw/goto · /hw/cmd┌───────────────────┐
+│ satelite_gui │─/gui/*──────►│      central_node     │──────────────────►│    uart_bridge    │
+│ interfaz_QT  │              │  auto · manual · stop │                   │  serial 9600 8N1  │
+│  (PySide6)   │◄─/central/*──│ PID · límites · NORAD │◄──────────────────│    ASCII · PIC    │
+└──────────────┘              │                       │ /hw/rx (respuesta)└───────────────────┘
+                              └───────────────────────┘                             │
+                                          │ /posicion_controller/commands (rad)     │
+                                          ▼ (retorno: /joint_states)                │
+                              ┌───────────────────────┐                             ▼
+                              │      ros2_control     │                   ┌───────────────────┐
+                              └───────────────────────┘                   │    PIC16F18446    │
+                                          │                               │   PID · encoder   │
+                                          ▼                               │ G · P I D · S Z X │
+                              ┌───────────────────────┐                   └───────────────────┘
+                              │       Gazebo Sim      │                             ▼
+                              │    (gemelo digital)   │                   ┌───────────────────┐
+                              └───────────────────────┘                   │    Antena real    │
+                                          │                               │ azimut + elevación│
+                                          ▼                               └───────────────────┘
+                              ┌───────────────────────┐
+                              │ robot_state_publisher │
+                              │     + RViz2 (/tf)     │
+                              └───────────────────────┘
 ```
 
 ### 🔄 Flujo en una frase
