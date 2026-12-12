@@ -12,11 +12,18 @@ PIC -> ROS
   * Cada linea que manda el PIC se publica en /hw/rx (std_msgs/String).
     El central extrae de ahi la posicion real del encoder (parametro rx_regex).
 
+Robustez UART (ver parametros settle_s, cmd_gap_s, resend_s, target_timeout_s):
+  * No escribe hasta settle_s despues de abrir el puerto (el PIC puede reiniciarse).
+  * Toda escritura sale por un unico temporizador (tx_tick) con pausa entre lineas.
+  * El G vigente se refresca cada resend_s: un G perdido ya no deja el modelo quieto.
+
 Otras fuentes (parametro source), utiles para probar sin el central:
   * look_angles: Float64MultiArray [az, el, eclipsado] en /satelite/look_angles (n2yo_connect)
   * twist: Twist/TwistStamped generico (topic_in, az_field, el_field, units)
 """
 import math
+import time
+from collections import deque
 
 import rclpy
 from rclpy.node import Node
@@ -34,9 +41,15 @@ DEFAULT_TOPIC_IN = {
 }
 
 
+def _fmt(value):
+    """Decimal fijo con punto, sin notacion cientifica y sin '-0.00'."""
+    text = f'{value:.2f}'
+    return '0.00' if text == '-0.00' else text
+
+
 def format_goto(az, el):
     """Comando G para el firmware. Siempre decimal fijo (sin notacion cientifica)."""
-    return f'G{az:.2f},{el:.2f}'
+    return f'G{_fmt(az)},{_fmt(el)}'
 
 
 def get_field(twist, path):
@@ -66,6 +79,11 @@ class SerialBridge(Node):
         self.declare_parameter('min_period_s', 0.1)
         self.declare_parameter('deadband_deg', 0.05)
         self.declare_parameter('reconnect_s', 2.0)
+        # Robustez de la UART
+        self.declare_parameter('settle_s', 1.5)          # espera tras abrir el puerto (el PIC puede reiniciarse)
+        self.declare_parameter('cmd_gap_s', 0.06)        # pausa minima entre lineas (el firmware cierra a los 50 ms)
+        self.declare_parameter('resend_s', 2.0)          # reenvia el G vigente cada N s (0 = nunca)
+        self.declare_parameter('target_timeout_s', 1.5)  # sin /hw/goto por N s => se olvida el objetivo
 
         p = self.get_parameter
         self.port = p('port').value
@@ -77,6 +95,11 @@ class SerialBridge(Node):
         self.el_field = p('el_field').value
         self.units = p('units').value
         self.deadband = float(p('deadband_deg').value)
+        self.min_period = float(p('min_period_s').value)
+        self.settle_s = float(p('settle_s').value)
+        self.cmd_gap = float(p('cmd_gap_s').value)
+        self.resend_s = float(p('resend_s').value)
+        self.target_timeout = float(p('target_timeout_s').value)
 
         if self.source not in SOURCES:
             raise ValueError(f'source debe ser uno de {SOURCES}')
@@ -91,8 +114,14 @@ class SerialBridge(Node):
 
         self.ser = None
         self.buf = b''
-        self.pending = None        # (az, el) mas reciente recibido por ROS
-        self.last_sent = None      # (az, el) ultimo enviado al PIC
+        self.target = None         # (az, el) vigente, mas reciente recibido por ROS
+        self.t_target = 0.0        # instante en que llego
+        self.last_sent = None      # (az, el) ultimo G enviado al PIC
+        self.t_goto = 0.0          # instante del ultimo G enviado
+        self.outbox = deque(maxlen=32)   # comandos S/Z/X/P/I/D pendientes de salir
+        self.ready_at = 0.0        # no se escribe antes de este instante
+        self.t_tx = 0.0            # instante de la ultima linea escrita
+        self.rx_count = 0
 
         if self.source == 'central':
             self.create_subscription(Twist, topic_in, self.on_goto, 10)
@@ -105,7 +134,7 @@ class SerialBridge(Node):
         self.pub_rx = self.create_publisher(String, topic_rx, 50)
 
         self.create_timer(0.01, self.read_serial)
-        self.create_timer(float(p('min_period_s').value), self.flush_goto)
+        self.create_timer(0.02, self.tx_tick)
         self.create_timer(float(p('reconnect_s').value), self.ensure_open)
         self.ensure_open()
 
@@ -119,13 +148,17 @@ class SerialBridge(Node):
         if self.ser is not None and self.ser.is_open:
             return
         try:
-            self.ser = serial.Serial(self.port, self.baud, timeout=0)
+            self.ser = serial.Serial(self.port, self.baud, timeout=0, write_timeout=0.5)
             self.buf = b''
             self.last_sent = None   # tras reconectar se reenvia el objetivo actual
-            self.get_logger().info(f'Puerto {self.port} abierto')
+            # Al abrir el puerto el adaptador puede reiniciar el PIC: no se escribe
+            # hasta que haya arrancado, si no el primer comando se pierde.
+            self.ready_at = time.monotonic() + self.settle_s
+            self.get_logger().info(
+                f'Puerto {self.port} abierto (esperando {self.settle_s:.1f} s antes de enviar)')
         except (serial.SerialException, OSError) as e:
             self.ser = None
-            self.get_logger().warn(f'No se pudo abrir {self.port}: {e}',
+            self.get_logger().warning(f'No se pudo abrir {self.port}: {e}',
                                    throttle_duration_sec=10.0)
 
     def _close(self):
@@ -136,17 +169,18 @@ class SerialBridge(Node):
             self.ser = None
 
     def send_line(self, text):
-        """Envia una linea completa en UNA sola escritura (el firmware cierra la
-        linea si pasan 50 ms sin recibir nada)."""
+        """Escribe una linea completa en UNA sola escritura (el firmware cierra la
+        linea si pasan 50 ms sin recibir nada). Solo la llama tx_tick."""
         text = text.strip()
         if not text:
             return False
         if len(text) > MAX_LINE:
-            self.get_logger().warn(f'Comando demasiado largo ({len(text)}>{MAX_LINE}): "{text}"')
+            self.get_logger().warning(
+                f'Comando demasiado largo ({len(text)}>{MAX_LINE}): "{text}"')
             return False
         if self.ser is None or not self.ser.is_open:
-            self.get_logger().warn('Serial cerrado, comando descartado',
-                                   throttle_duration_sec=5.0)
+            self.get_logger().warning('Serial cerrado, comando descartado',
+                                      throttle_duration_sec=5.0)
             return False
         try:
             self.ser.write((text + '\n').encode('ascii', errors='ignore'))
@@ -154,6 +188,7 @@ class SerialBridge(Node):
             self.get_logger().error(f'Error escribiendo serial: {e}')
             self._close()
             return False
+        self.t_tx = time.monotonic()
         self.get_logger().info(f'-> PIC: {text}')
         return True
 
@@ -173,6 +208,9 @@ class SerialBridge(Node):
             raw, self.buf = self.buf.split(b'\n', 1)
             text = raw.decode('ascii', errors='ignore').strip()
             if text:
+                if self.rx_count == 0:
+                    self.get_logger().info(f'Primera linea del PIC: "{text}"')
+                self.rx_count += 1
                 self.pub_rx.publish(String(data=text))
         if len(self.buf) > 4096:
             self.buf = b''
@@ -185,7 +223,7 @@ class SerialBridge(Node):
     def on_look_angles(self, msg):
         # Contrato n2yo_connect: data = [azimut, elevacion, eclipsado] (grados)
         if len(msg.data) < 2:
-            self.get_logger().warn('look_angles con menos de 2 valores, ignorado',
+            self.get_logger().warning('look_angles con menos de 2 valores, ignorado',
                                    throttle_duration_sec=5.0)
             return
         self.set_target(float(msg.data[0]), float(msg.data[1]), units='deg')
@@ -202,29 +240,57 @@ class SerialBridge(Node):
             az, el = math.degrees(az), math.degrees(el)
         if el < self.min_el:       # p. ej. satelite bajo el horizonte
             return
-        self.pending = (az, el)
+        self.target = (az, el)
+        self.t_target = time.monotonic()
 
-    def flush_goto(self):
-        """Limita la tasa y evita reenviar valores casi iguales."""
-        if self.pending is None:
+    def tx_tick(self):
+        """Unico punto de escritura al PIC (cada 20 ms).
+
+        Orden: 1) comandos S/Z/X/P/I/D en cola, 2) el G vigente cuando cambia
+        (limitado por min_period_s y deadband_deg) o cada resend_s como
+        refresco, para que un G perdido por el PIC no deje el modelo quieto.
+        Entre dos lineas siempre pasan al menos cmd_gap_s.
+        """
+        now = time.monotonic()
+        if self.ser is None or not self.ser.is_open or now < self.ready_at:
             return
-        az, el = self.pending
-        self.pending = None
-        if self.last_sent is not None:
-            if (abs(az - self.last_sent[0]) < self.deadband and
-                    abs(el - self.last_sent[1]) < self.deadband):
-                return
-        if self.send_line(format_goto(az, el)):
-            self.last_sent = (az, el)
+        if now - self.t_tx < self.cmd_gap:
+            return
+
+        if self.outbox:
+            self.send_line(self.outbox.popleft())
+            return
+
+        if self.target is None:
+            return
+        if now - self.t_target > self.target_timeout:
+            self.target = None     # el central dejo de publicar (p. ej. modo stop)
+            return
+
+        az, el = self.target
+        elapsed = now - self.t_goto
+        if self.last_sent is None:
+            changed = True
+        else:
+            changed = (abs(az - self.last_sent[0]) >= self.deadband or
+                       abs(el - self.last_sent[1]) >= self.deadband)
+        refresh = self.resend_s > 0.0 and elapsed >= self.resend_s
+        if (changed and elapsed >= self.min_period) or refresh:
+            if self.send_line(format_goto(az, el)):
+                self.last_sent = (az, el)
+                self.t_goto = now
 
     def on_cmd(self, msg):
-        # Un comando (S, Z, X, PID...) cancela el objetivo pendiente: asi un G que
+        # Un comando (S, Z, X, PID...) cancela el objetivo vigente: asi un G que
         # llego justo antes de un S no vuelve a mover la antena despues de parar.
         # Y se olvida el ultimo G enviado para que, al reanudar, el objetivo se
         # reenvie aunque sea igual al anterior (el PIC pudo haber parado).
-        self.pending = None
+        text = msg.data.strip()
+        if not text:
+            return
+        self.target = None
         self.last_sent = None
-        self.send_line(msg.data)
+        self.outbox.append(text)
 
 
 def main(args=None):

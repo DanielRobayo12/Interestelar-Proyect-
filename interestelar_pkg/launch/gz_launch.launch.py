@@ -7,6 +7,7 @@ from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import PathJoinSubstitution, LaunchConfiguration
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 from xacro import process_file
 
 
@@ -27,6 +28,7 @@ ARGUMENTS = [
     DeclareLaunchArgument('port', default_value='/dev/ttyUSB0',description='Puerto serie del PIC16F18446'),
     DeclareLaunchArgument('baud', default_value='9600', description="Baudrate de comunicacion serial"),
     DeclareLaunchArgument('gui', default_value='true', description='Abrir la interfaz Qt'),
+    DeclareLaunchArgument('hw', default_value='true', description='Lanzar uart_bridge (puerto serie con el PIC)'),
 ]
 
 # ========== Get robot descrption files ==========
@@ -114,9 +116,10 @@ def generate_launch_description():
                 executable='uart_bridge',
                 name='serial_bridge', 
                 output='screen',
+                condition=IfCondition(LaunchConfiguration('hw')),
                 parameters=[{
-                    'port': LaunchConfiguration('port'),
-                    'baud': LaunchConfiguration('baud'),
+                    'port': ParameterValue(LaunchConfiguration('port'), value_type=str),
+                    'baud': ParameterValue(LaunchConfiguration('baud'), value_type=int),
                     # Recibe el objetivo del central por /hw/goto, /hw/cmd y devuelve /hw/rx
                     'source': 'central',
                 }])
@@ -137,7 +140,7 @@ def generate_launch_description():
 
     ld.add_action(central)
     ld.add_action(n2yo)
-    #ld.add_action(uart)
+    ld.add_action(uart)   # puente serie con el PIC (desactivar con hw:=false)
     ld.add_action(gui)
 
    
